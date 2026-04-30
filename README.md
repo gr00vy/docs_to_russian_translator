@@ -267,6 +267,12 @@ The batch files include a `pause` command at the end to keep the window open. If
 - Try right-clicking the `.bat` file → "Run as administrator"
 - Make sure you're running the `.bat` file directly, not opening it in Notepad (right-click → Open with → Choose "Command Prompt")
 
+### When I open the .docx translation in MS Word, it gives a 'file corrupted' warning
+
+Just press "ok" and ignore. The warning is too vague, and the .docx file structure is too complex.
+It could be anything in it. Documents are still open, and you can save them, overwriting the 'corrupted' file.
+So not a big deal.
+
 ## File Structure
 
 ```
