@@ -36,7 +36,7 @@ def find_python_exe():
 
 def generate_batch(script_path, batch_path):
     """Create a .bat wrapper that calls the Python script with proper quoting."""
-    content = f"@echo off\n\"{script_path}\" \"%1\"\n"
+    content = f'@echo off\n"{find_python_exe()}" "{script_path}" "%~1"\n'
     with open(batch_path, "w", encoding="utf-8") as f:
         f.write(content)
     print(f"  Created {batch_path}")
@@ -51,87 +51,117 @@ def run_cmd(args):
         return False, e.stderr
 
 
+import winreg
+
+def get_progid(ext):
+    # 1. Try UserChoice (modern Windows)
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            f"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{ext}\\UserChoice"
+        )
+        value, _ = winreg.QueryValueEx(key, "ProgId")
+        return value
+    except FileNotFoundError:
+        pass
+
+    # 2. Fallback to HKCU Classes
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"Software\\Classes\\{ext}")
+        value, _ = winreg.QueryValueEx(key, "")
+        return value
+    except FileNotFoundError:
+        pass
+
+    # 3. Fallback to HKCR
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ext)
+        value, _ = winreg.QueryValueEx(key, "")
+        return value
+    except FileNotFoundError:
+        pass
+
+    raise RuntimeError(f"Could not resolve ProgID for {ext}")
+
+
 def install():
     print("Installing 'Translate to Russian' context menu entries…\n")
-
-    # Verify scripts exist
-    for path in (DOCX_SCRIPT, PPTX_SCRIPT):
-        if not os.path.isfile(path):
-            print(f"Error: script not found: {path}", file=sys.stderr)
-            sys.exit(1)
+    
+    if not (os.path.isfile(DOCX_SCRIPT) and os.path.isfile(PPTX_SCRIPT)):
+        print("Error: Python translator scripts not found.", file=sys.stderr)
+        sys.exit(1)
 
     python_exe = find_python_exe()
-    print(f"  Python: {python_exe}")
-    print(f"  Scripts dir: {SCRIPT_DIR}\n")
-
-    # Generate batch wrappers
+    print(f"  Python: {python_exe}\n")
+    
     generate_batch(DOCX_SCRIPT, DOCX_BATCH)
     generate_batch(PPTX_SCRIPT, PPTX_BATCH)
 
-    # Build registry commands
-    docx_cmd = f'"{python_exe}" "{DOCX_BATCH}" "%1"'
-    pptx_cmd = f'"{python_exe}" "{PPTX_BATCH}" "%1"'
+    docx_class = get_progid(".docx")
+    pptx_class = get_progid(".pptx")
 
     entries = [
-        (REG_ROOT_R, docx_cmd),
-        (REG_PPTX_R, pptx_cmd),
+        (fr"Software\Classes\{docx_class}\shell\TranslateToRussian", DOCX_BATCH),
+        (fr"Software\Classes\{pptx_class}\shell\TranslateToRussian", PPTX_BATCH),
     ]
+    
+    for subkey_path, batch_file in entries:
+        try:
+            # 1. Create the menu item key
+            menu_key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, subkey_path)
+            winreg.SetValueEx(menu_key, "MUIVerb", 0, winreg.REG_SZ, "Translate to Russian")
+            winreg.SetValueEx(menu_key, "", 0, winreg.REG_SZ, "")  # Empty default (best practice)
+            menu_key.Close()
 
-    ok_count = 0
-    fail_count = 0
+            # 2. Create the required 'command' subkey
+            cmd_key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, f"{subkey_path}\\command")
+            cmd_line = f'"{batch_file}" "%1"'
+            winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, cmd_line)
+            cmd_key.Close()
 
-    for reg_path, cmd in entries:
-        # Create the key and set both "MUIVerb" (display name) and "Command"
-        lines = [f"Windows Registry Editor Version 5.00\n"]
-        lines.append(f'[{reg_path}]')
-        lines.append('"MUIVerb"="Translate to Russian"')
-        lines.append(f'"Command"="{cmd}"')
+            ext = subkey_path.split("\\")[-2].lstrip(".")
+            print(f"  ✓ .{ext} context menu installed")
+        except Exception as e:
+            print(f"  ✗ Failed to install for {subkey_path.split('.')[-1]}: {e}", file=sys.stderr)
 
-        reg_file = os.path.join(SCRIPT_DIR, "_install_temp.reg")
-        with open(reg_file, "w", encoding="utf-16-le") as f:
-            # Write BOM for UTF-16 LE (required by reg import)
-            f.write("\xff\xfe")
-            for line in lines:
-                f.write(line + "\n")
-
-        success, output = run_cmd(["reg", "import", reg_file])
-        os.remove(reg_file)
-
-        ext = reg_path.split("\\")[-2].lstrip(".")
-        if success:
-            print(f"  ✓ {ext} context menu installed")
-            ok_count += 1
-        else:
-            print(f"  ✗ Failed to install {ext}: {output.strip()}", file=sys.stderr)
-            fail_count += 1
-
-    print(f"\nDone: {ok_count} installed, {fail_count} failed.")
-    if fail_count == 0:
-        print("Right-click any .docx or .pptx file in Explorer → 'Translate to Russian'.")
+    print("\nDone. Right-click a .docx/.pptx file → 'Translate to Russian'.")
 
 
 def uninstall():
     print("Removing context menu entries…\n")
+    
+    # Use HKCU for reliable reg delete behavior across all Windows versions
+    docx_class = get_progid(".docx")
+    pptx_class = get_progid(".pptx")
 
-    # Delete registry keys
-    for reg_path in (REG_ROOT_R, REG_PPTX_R):
+    reg_paths = [
+        fr"HKCU\Software\Classes\{docx_class}\shell\TranslateToRussian",
+        fr"HKCU\Software\Classes\{pptx_class}\shell\TranslateToRussian",
+    ]    
+    for reg_path in reg_paths:
         ext = reg_path.split("\\")[-2].lstrip(".")
-        success, output = run_cmd(["reg", "delete", reg_path, "/f"])
-        if success:
-            print(f"  ✓ {ext} context menu removed")
-        else:
-            # Key might not exist — that's fine
-            if "ERROR" in (output or "").upper():
-                print(f"  ⚠ Could not remove {ext}: {output.strip()}", file=sys.stderr)
+        try:
+            success, output = run_cmd(["reg", "delete", reg_path, "/f"])
+            if success:
+                print(f"  ✓ {ext} context menu removed")
             else:
-                print(f"  ✓ {ext} context menu removed (wasn't present)")
-
-    # Clean up batch files
+                # Exit code 2 means the key doesn't exist. This is perfectly normal during uninstall.
+                if "could not find" in (output or "").lower():
+                    print(f"  ✓ {ext} context menu removed (wasn't present)")
+                else:
+                    print(f"  ⚠ Could not remove {ext}: {output.strip()}", file=sys.stderr)
+        except Exception as e:
+            print(f"  ✗ Unexpected error for {ext}: {e}", file=sys.stderr)
+            
+    # Clean up batch files with explicit error handling
     for bat in (DOCX_BATCH, PPTX_BATCH):
         if os.path.isfile(bat):
-            os.remove(bat)
-            print(f"  Removed {bat}")
-
+            try:
+                os.remove(bat)
+                print(f"  Removed {bat}")
+            except OSError as e:
+                print(f"  ⚠ Failed to remove {bat}: {e}", file=sys.stderr)
+                
     print("\nUninstall complete.")
 
 
